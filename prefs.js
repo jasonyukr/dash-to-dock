@@ -99,6 +99,9 @@ class MonitorsConfig {
             }
 
             const [serial_, monitors, logicalMonitors] = resources;
+            this._primaryMonitor = null;
+            this._monitors = [];
+            this._logicalMonitors = [];
             let index = 0;
             for (const monitor of monitors) {
                 const [monitorSpecs, modes_, props] = monitor;
@@ -130,6 +133,20 @@ class MonitorsConfig {
                         break;
                     }
                 }
+            }
+
+            if (!this._primaryMonitor) {
+                // Mutter did not report any primary monitor (it may happen
+                // while the monitors are being reconfigured), so let's just
+                // pick the first active one, if any.
+                this._primaryMonitor = this._monitors.find(m => m.active);
+                if (this._primaryMonitor)
+                    this._primaryMonitor.isPrimary = true;
+            }
+
+            if (!this._primaryMonitor) {
+                this.emit('updated');
+                return;
             }
 
             const activeMonitors = this._monitors.filter(m => m.active);
@@ -277,7 +294,14 @@ var Settings = GObject.registerClass({
         if (!this._monitors?.length || this._updatingSettings)
             return;
 
-        const preferredMonitor = this._monitors[combo.get_active()].connector;
+        const monitor = this._monitors[combo.get_active()];
+        if (!monitor)
+            return;
+
+        // The primary monitor is saved symbolically, so that the dock keeps
+        // following the primary monitor, whatever it is, instead of being
+        // bound to the connector that happens to be the primary one right now.
+        const preferredMonitor = monitor.isPrimary ? 'primary' : monitor.connector;
 
         this._updatingSettings = true;
         this._settings.set_string('preferred-monitor-by-connector', preferredMonitor);
@@ -404,37 +428,52 @@ var Settings = GObject.registerClass({
         const preferredMonitorByConnector = this._settings.get_string('preferred-monitor-by-connector');
         const dockMonitorCombo = this._builder.get_object('dock_monitor_combo');
 
-        this._monitors = [];
-        dockMonitorCombo.remove_all();
-        let primaryIndex = -1;
+        // Filling the combo and selecting a row emits its "changed" signal, but
+        // here we're just reflecting the current settings in the UI, so nothing
+        // must be written back: in particular, when the configured monitor is
+        // not currently connected we fall back to showing the primary one, and
+        // saving that would silently overwrite the user configuration.
+        const wasUpdatingSettings = this._updatingSettings;
+        this._updatingSettings = true;
 
-        // Add connected monitors
-        for (const monitor of this._monitorsConfig.monitors) {
-            if (!monitor.active && monitor.index !== preferredMonitor)
-                continue;
+        try {
+            this._monitors = [];
+            dockMonitorCombo.remove_all();
+            let primaryIndex = -1;
 
-            if (monitor.isPrimary) {
-                dockMonitorCombo.append_text(
-                    /* Translators: This will be followed by Display Name - Connector. */
-                    `${__('Primary monitor: ') + monitor.displayName} - ${
-                        monitor.connector}`);
-                primaryIndex = this._monitors.length;
-            } else {
-                dockMonitorCombo.append_text(
-                    /* Translators: Followed by monitor index, Display Name - Connector. */
-                    `${__('Secondary monitor ') + (monitor.index + 1)} - ${
-                        monitor.displayName} - ${monitor.connector}`);
+            // Add connected monitors
+            for (const monitor of this._monitorsConfig.monitors) {
+                if (!monitor.active && monitor.index !== preferredMonitor)
+                    continue;
+
+                if (monitor.isPrimary) {
+                    dockMonitorCombo.append_text(
+                        /* Translators: This will be followed by Display Name - Connector. */
+                        `${__('Primary monitor: ') + monitor.displayName} - ${
+                            monitor.connector}`);
+                    primaryIndex = this._monitors.length;
+                } else {
+                    dockMonitorCombo.append_text(
+                        /* Translators: Followed by monitor index, Display Name - Connector. */
+                        `${__('Secondary monitor ') + (monitor.index + 1)} - ${
+                            monitor.displayName} - ${monitor.connector}`);
+                }
+
+                this._monitors.push(monitor);
+
+                if (monitor.index === preferredMonitor ||
+                    (preferredMonitor === -2 &&
+                     (preferredMonitorByConnector === 'primary'
+                         ? monitor.isPrimary
+                         : preferredMonitorByConnector === monitor.connector)))
+                    dockMonitorCombo.set_active(this._monitors.length - 1);
             }
 
-            this._monitors.push(monitor);
-
-            if (monitor.index === preferredMonitor ||
-                (preferredMonitor === -2 && preferredMonitorByConnector === monitor.connector))
-                dockMonitorCombo.set_active(this._monitors.length - 1);
+            if (dockMonitorCombo.get_active() < 0 && primaryIndex >= 0)
+                dockMonitorCombo.set_active(primaryIndex);
+        } finally {
+            this._updatingSettings = wasUpdatingSettings;
         }
-
-        if (dockMonitorCombo.get_active() < 0 && primaryIndex >= 0)
-            dockMonitorCombo.set_active(primaryIndex);
     }
 
     _bindSettings() {

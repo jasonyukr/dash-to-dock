@@ -1994,9 +1994,15 @@ var DockManager = class DashToDockDockManager {
 
         this._preferredMonitorIndex = this.settings.preferredMonitor;
         if (this._preferredMonitorIndex === -2) {
-            const monitorManager = Utils.getMonitorManager();
-            this._preferredMonitorIndex = monitorManager.get_monitor_for_connector(
-                this.settings.preferredMonitorByConnector);
+            const connector = this.settings.preferredMonitorByConnector;
+            if (connector === 'primary') {
+                // Follow the primary monitor, whatever it currently is.
+                this._preferredMonitorIndex = Main.layoutManager.primaryIndex;
+            } else {
+                const monitorManager = Utils.getMonitorManager();
+                this._preferredMonitorIndex =
+                    monitorManager.get_monitor_for_connector(connector);
+            }
         } else if (this._preferredMonitorIndex >= 0) {
             // Primary monitor used to be always 0 in Gdk, but the shell has a different
             // concept (where the order depends on mutter order).
