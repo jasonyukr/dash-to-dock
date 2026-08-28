@@ -1,6 +1,6 @@
 // -*- mode: js; js-indent-level: 4; indent-tabs-mode: nil -*-
 
-/* exported DockDash */
+/* exported DockDash, MAGNIFICATION */
 
 const {
     Clutter,
@@ -36,7 +36,10 @@ const DASH_VISIBILITY_TIMEOUT = 3;
 // macOS-like hover magnification: the pointed icon is the biggest one, and the
 // icons around it are progressively less magnified, so that the dock reacts to
 // the pointer as a whole instead of just highlighting a single item.
-const MAGNIFICATION = 1.25;
+// The icons grow away from the screen edge and are allowed to overflow the
+// dock, as they do on macOS, so this is exported for the slide container to
+// size its clipping accordingly.
+var MAGNIFICATION = 2;
 // Amount of the extra size that is passed over to each further neighbour.
 const MAGNIFICATION_FALLOFF = 0.45;
 // How many icons per side are affected by the magnification.
@@ -163,6 +166,14 @@ var DockDash = GObject.registerClass({
         });
 
         this._scrollView.connect('scroll-event', this._onScrollEvent.bind(this));
+
+        // The scrollview clips its contents to its own allocation, which would
+        // cut the magnified icons at the dock edge. Replace that with a clip
+        // that is only tight along the scrolling axis and open towards the
+        // screen: the slide container clips the whole dash anyway.
+        this._scrollView.clip_to_allocation = false;
+        this._scrollView.connect('notify::allocation',
+            () => this._updateScrollViewClip());
 
         this._boxContainer = new St.BoxLayout({
             x_align: Clutter.ActorAlign.FILL,
@@ -516,10 +527,51 @@ var DockDash = GObject.registerClass({
         }
     }
 
+    // How much the magnified icons stick out of the dock, towards the screen.
+    _magnificationOverflow() {
+        return Math.ceil(this.iconSize * (MAGNIFICATION - 1));
+    }
+
+    _updateScrollViewClip() {
+        const box = this._scrollView.get_allocation_box();
+        const width = box.get_width();
+        const height = box.get_height();
+        const overflow = this._magnificationOverflow();
+
+        switch (this._position) {
+        case St.Side.LEFT:
+            this._scrollView.set_clip(0, 0, width + overflow, height);
+            break;
+        case St.Side.RIGHT:
+            this._scrollView.set_clip(-overflow, 0, width + overflow, height);
+            break;
+        case St.Side.TOP:
+            this._scrollView.set_clip(0, 0, width, height + overflow);
+            break;
+        case St.Side.BOTTOM:
+            this._scrollView.set_clip(0, -overflow, width, height + overflow);
+            break;
+        }
+    }
+
+    // Icons grow away from the screen edge, keeping their edge-most side
+    // anchored, the way the macOS dock does.
+    _magnificationPivot() {
+        switch (this._position) {
+        case St.Side.LEFT:
+            return [0, 0.5];
+        case St.Side.RIGHT:
+            return [1, 0.5];
+        case St.Side.TOP:
+            return [0.5, 0];
+        default:
+            return [0.5, 1];
+        }
+    }
+
     // The actor that is actually magnified: the bin holding the icon texture.
-    // It is surrounded by the paddings of the '.overview-icon' and of the
-    // '.app-well-app' button, so it can grow without being clipped by the
-    // scrollview, and without affecting the dash allocation at all.
+    // Scaling it leaves the dash allocation untouched, so magnifying an icon
+    // never moves the others.
     _iconBinOf(item) {
         return item?.child?.icon?._iconBin ?? item?.icon?._iconBin ?? null;
     }
@@ -570,7 +622,7 @@ var DockDash = GObject.registerClass({
             if (iconBin.scale_x === scale && !iconBin.get_transition('scale-x'))
                 return;
 
-            iconBin.set_pivot_point(0.5, 0.5);
+            iconBin.set_pivot_point(...this._magnificationPivot());
             iconBin.ease({
                 scale_x: scale,
                 scale_y: scale,

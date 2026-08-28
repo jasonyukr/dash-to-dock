@@ -158,8 +158,35 @@ const DashSlideContainer = GObject.registerClass({
 
         this.child.allocate(childBox);
 
-        this.child.set_clip(-childBox.x1, -childBox.y1,
-            -childBox.x1 + availWidth, -childBox.y1 + availHeight);
+        // The clip is what hides the slided out part of the dock. Open it up
+        // towards the screen by the room the magnified icons need, so that they
+        // can stick out of the dock as they do on macOS, while the sliding
+        // side stays clipped exactly as before.
+        const overflow = Math.ceil(DockManager.settings.dashMaxIconSize *
+            (DockDash.MAGNIFICATION - 1));
+        let clipX = -childBox.x1;
+        let clipY = -childBox.y1;
+        let clipWidth = -childBox.x1 + availWidth;
+        let clipHeight = -childBox.y1 + availHeight;
+
+        switch (this.side) {
+        case St.Side.LEFT:
+            clipWidth += overflow;
+            break;
+        case St.Side.RIGHT:
+            clipX -= overflow;
+            clipWidth += overflow;
+            break;
+        case St.Side.TOP:
+            clipHeight += overflow;
+            break;
+        case St.Side.BOTTOM:
+            clipY -= overflow;
+            clipHeight += overflow;
+            break;
+        }
+
+        this.child.set_clip(clipX, clipY, clipWidth, clipHeight);
     }
 
     /**
