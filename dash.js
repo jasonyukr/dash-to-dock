@@ -33,6 +33,16 @@ const {
 const { DASH_ANIMATION_TIME } = Dash;
 const DASH_VISIBILITY_TIMEOUT = 3;
 
+// macOS-like hover magnification: the pointed icon is the biggest one, and the
+// icons around it are progressively less magnified, so that the dock reacts to
+// the pointer as a whole instead of just highlighting a single item.
+const MAGNIFICATION = 1.25;
+// Amount of the extra size that is passed over to each further neighbour.
+const MAGNIFICATION_FALLOFF = 0.45;
+// How many icons per side are affected by the magnification.
+const MAGNIFICATION_SPREAD = 2;
+const MAGNIFICATION_DURATION = 150;
+
 const Labels = Object.freeze({
     SHOW_MOUNTS: Symbol('show-mounts'),
     FIRST_LAST_CHILD_WORKAROUND: Symbol('first-last-child-workaround'),
@@ -183,6 +193,7 @@ var DockDash = GObject.registerClass({
         this.showAppsButton.connect('notify::hover', a => {
             if (this._showAppsIcon.get_parent() === this._boxContainer)
                 this._ensureItemVisibility(a);
+            this._queueMagnificationUpdate();
         });
         if (!this._isHorizontal)
             this._showAppsIcon.y_align = Clutter.ActorAlign.START;
@@ -288,6 +299,11 @@ var DockDash = GObject.registerClass({
 
     _onDestroy() {
         this.iconAnimator.destroy();
+
+        if (this._magnificationUpdateId) {
+            GLib.source_remove(this._magnificationUpdateId);
+            this._magnificationUpdateId = 0;
+        }
 
         if (this._requiresVisibilityTimeout) {
             GLib.source_remove(this._requiresVisibilityTimeout);
@@ -500,6 +516,70 @@ var DockDash = GObject.registerClass({
         }
     }
 
+    // The actor that is actually magnified: the bin holding the icon texture.
+    // It is surrounded by the paddings of the '.overview-icon' and of the
+    // '.app-well-app' button, so it can grow without being clipped by the
+    // scrollview, and without affecting the dash allocation at all.
+    _iconBinOf(item) {
+        return item?.child?.icon?._iconBin ?? item?.icon?._iconBin ?? null;
+    }
+
+    _isItemHovered(item) {
+        return !!(item?.child?.hover ?? item?.toggleButton?.hover);
+    }
+
+    // The dash items in visual order, so that neighbours can be magnified too.
+    _magnifiableItems() {
+        const items = this._box.get_children().filter(item => this._iconBinOf(item));
+
+        if (this._showAppsIcon.get_parent() === this._boxContainer) {
+            if (Docking.DockManager.settings.showAppsAtTop)
+                items.unshift(this._showAppsIcon);
+            else
+                items.push(this._showAppsIcon);
+        }
+
+        return items;
+    }
+
+    // Moving the pointer from an icon to the next one makes the former emit
+    // notify::hover before the latter, so updating on idle coalesces the two
+    // events and avoids a spurious shrink-and-grow in between.
+    _queueMagnificationUpdate() {
+        if (this._magnificationUpdateId)
+            return;
+
+        this._magnificationUpdateId = GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
+            this._magnificationUpdateId = 0;
+            this._updateMagnification();
+            return GLib.SOURCE_REMOVE;
+        });
+    }
+
+    _updateMagnification() {
+        const items = this._magnifiableItems();
+        const hoveredIndex = items.findIndex(item => this._isItemHovered(item));
+
+        items.forEach((item, index) => {
+            const iconBin = this._iconBinOf(item);
+            const distance = hoveredIndex < 0
+                ? Number.MAX_SAFE_INTEGER : Math.abs(index - hoveredIndex);
+            const scale = distance > MAGNIFICATION_SPREAD ? 1
+                : 1 + (MAGNIFICATION - 1) * MAGNIFICATION_FALLOFF ** distance;
+
+            if (iconBin.scale_x === scale && !iconBin.get_transition('scale-x'))
+                return;
+
+            iconBin.set_pivot_point(0.5, 0.5);
+            iconBin.ease({
+                scale_x: scale,
+                scale_y: scale,
+                duration: MAGNIFICATION_DURATION,
+                mode: Clutter.AnimationMode.EASE_OUT_QUAD,
+            });
+        });
+    }
+
     _createAppItem(app) {
         const appIcon = new AppIcons.makeAppIcon(app, this._monitorIndex, this.iconAnimator);
 
@@ -519,7 +599,10 @@ var DockDash = GObject.registerClass({
         const item = new DockDashItemContainer(this._position);
         item.setChild(appIcon);
 
-        appIcon.connect('notify::hover', a => this._ensureItemVisibility(a));
+        appIcon.connect('notify::hover', a => {
+            this._ensureItemVisibility(a);
+            this._queueMagnificationUpdate();
+        });
         appIcon.connect('clicked', actor => {
             ensureActorVisibleInScrollView(this._scrollView, actor);
         });

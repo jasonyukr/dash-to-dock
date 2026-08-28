@@ -28,6 +28,7 @@ const RunningIndicatorStyle = Object.freeze({
     CILIORA: 6,
     METRO: 7,
     BINARY: 8,
+    MACOS: 9,
 });
 
 const MAX_WINDOWS_CLASSES = 4;
@@ -92,6 +93,10 @@ var AppIconIndicator = class DashToDockAppIconIndicator {
             break;
         case RunningIndicatorStyle.BINARY:
             runningIndicator = new RunningIndicatorBinary(source);
+            break;
+
+        case RunningIndicatorStyle.MACOS:
+            runningIndicator = new RunningIndicatorMacOS(source);
             break;
 
         default:
@@ -427,6 +432,37 @@ var RunningIndicatorDots = class DashToDockRunningIndicatorDots extends RunningI
     destroy() {
         this._area.destroy();
         super.destroy();
+    }
+};
+
+// A single dot, centered under the icon, as macOS does: the number of open
+// windows is not part of the dock language there, so it is not encoded here.
+var RunningIndicatorMacOS = class DashToDockRunningIndicatorMacOS extends RunningIndicatorDots {
+    _computeStyle() {
+        super._computeStyle();
+
+        // A bit bigger than a single dot of the DOTS style, and slightly
+        // detached from the icon edge.
+        this._radius = Math.max(this._width / 18, this._borderWidth / 2);
+        this._padding = Math.max(1, this._width / 24);
+    }
+
+    _drawIndicator(cr) {
+        if (!this._number)
+            return;
+
+        cr.setLineWidth(this._borderWidth);
+        Clutter.cairo_set_source_color(cr, this._borderColor);
+
+        // Drawn for the bottom case, the area is rotated for the other sides
+        cr.translate(this._width / 2 - this._radius, this._height - this._padding);
+        cr.newSubPath();
+        cr.arc(this._radius, -this._radius - this._borderWidth / 2,
+            this._radius, 0, 2 * Math.PI);
+
+        cr.strokePreserve();
+        Clutter.cairo_set_source_color(cr, this._bodyColor);
+        cr.fill();
     }
 };
 

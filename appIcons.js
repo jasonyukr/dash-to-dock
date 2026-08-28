@@ -92,6 +92,14 @@ let recentlyClickedAppMonitor = -1;
  * - Update minimization animation target
  * - Update menu if open on windows change
  */
+// macOS-like launch feedback: the icon hops towards the screen a couple of
+// times, with a decreasing amplitude, instead of zooming out.
+const LAUNCH_BOUNCE_COUNT = 2;
+const LAUNCH_BOUNCE_DURATION = 400;
+// Fraction of the icon size, further limited to the room available inside the
+// icon paddings, so that the scrollview never clips the bouncing icon.
+const LAUNCH_BOUNCE_HEIGHT = 0.45;
+
 var DockAbstractAppIcon = GObject.registerClass({
     GTypeFlags: GObject.TypeFlags.ABSTRACT,
     Properties: {
@@ -725,6 +733,53 @@ var DockAbstractAppIcon = GObject.registerClass({
             this._previewMenu.popup();
 
         return false;
+    }
+
+    animateLaunch() {
+        const iconBin = this.icon?._iconBin;
+        const position = Utils.getPosition();
+        const horizontal = position === St.Side.LEFT || position === St.Side.RIGHT;
+
+        // Room left by the '.overview-icon' and '.app-well-app' paddings on the
+        // side the icon bounces towards.
+        const room = !iconBin ? 0 : (horizontal
+            ? this.width - iconBin.width : this.height - iconBin.height) / 2;
+        const amplitude = Math.min(room, (iconBin?.height ?? 0) * LAUNCH_BOUNCE_HEIGHT);
+
+        if (!iconBin?.get_stage() || amplitude < 4) {
+            // Not enough room to bounce (tiny icons, shrunk dash), so fall back
+            // to the stock zoom-out animation.
+            super.animateLaunch();
+            return;
+        }
+
+        const property = horizontal ? 'translation_x' : 'translation_y';
+        const towardsScreen =
+            position === St.Side.LEFT || position === St.Side.TOP ? 1 : -1;
+
+        const bounce = (remaining, height) => {
+            if (!iconBin.get_stage())
+                return;
+
+            if (remaining <= 0) {
+                iconBin[property] = 0;
+                return;
+            }
+
+            iconBin.ease({
+                [property]: towardsScreen * height,
+                duration: LAUNCH_BOUNCE_DURATION / 2,
+                mode: Clutter.AnimationMode.EASE_OUT_QUAD,
+                onComplete: () => iconBin.ease({
+                    [property]: 0,
+                    duration: LAUNCH_BOUNCE_DURATION / 2,
+                    mode: Clutter.AnimationMode.EASE_IN_QUAD,
+                    onComplete: () => bounce(remaining - 1, height / 2),
+                }),
+            });
+        };
+
+        bounce(LAUNCH_BOUNCE_COUNT, amplitude);
     }
 
     // Try to do the right thing when attempting to launch a new window of an app. In
