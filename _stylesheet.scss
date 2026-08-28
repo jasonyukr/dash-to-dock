@@ -432,6 +432,13 @@ $dock_style_modes: [null, shrink, extended, extended-shrink];
   box-shadow: none;
 }
 
+/* The fade effect renders the scrollview through an offscreen buffer sized on
+ * its allocation, which would clip the magnified icons sticking out of it. */
+#dashtodockDashScrollview {
+  -st-vfade-offset: 0px;
+  -st-hfade-offset: 0px;
+}
+
 /* A floating, rounded bar, detached from the screen edge.
  *
  * No box-shadow here: St draws the shadow of a rounded box as a plain

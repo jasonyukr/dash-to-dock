@@ -44,7 +44,7 @@ var MAGNIFICATION = 2;
 const MAGNIFICATION_FALLOFF = 0.45;
 // How many icons per side are affected by the magnification.
 const MAGNIFICATION_SPREAD = 2;
-const MAGNIFICATION_DURATION = 150;
+const MAGNIFICATION_DURATION = 80;
 
 const Labels = Object.freeze({
     SHOW_MOUNTS: Symbol('show-mounts'),
@@ -195,6 +195,17 @@ var DockDash = GObject.registerClass({
         this._dashContainer.add_actor(this._scrollView);
         this._boxContainer.add_actor(this._box);
         this._scrollView.add_actor(this._boxContainer);
+
+        // StBoxLayout derives from StViewport, which clips its children to its
+        // own allocation: that is what would cut the magnified icons at the
+        // dock edge, well before the clips set below. Scrolled away icons stay
+        // clipped by the explicit clip set on the scrollview.
+        [this._boxContainer, this._box].forEach(box => {
+            if (box instanceof St.Viewport)
+                box.clip_to_view = false;
+            else
+                log(`dash-to-dock: ${box} is not a StViewport, icons may be clipped`);
+        });
 
         this._showAppsIcon = new AppIcons.DockShowAppsIcon(this._position);
         this._showAppsIcon.show(false);
