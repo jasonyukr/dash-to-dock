@@ -162,8 +162,12 @@ const DashSlideContainer = GObject.registerClass({
         // towards the screen by the room the magnified icons need, so that they
         // can stick out of the dock as they do on macOS, while the sliding
         // side stays clipped exactly as before.
-        const overflow = Math.ceil(DockManager.settings.dashMaxIconSize *
-            (DockDash.MAGNIFICATION - 1));
+        // Room for the magnified icons: towards the screen, and at both ends
+        // of the dock, where the icons are pushed by the ones that grew.
+        const growth = DockManager.settings.dashMaxIconSize *
+            (DockDash.MAGNIFICATION - 1);
+        const overflow = Math.ceil(growth);
+        const axisOverflow = Math.ceil(growth / 2);
         let clipX = -childBox.x1;
         let clipY = -childBox.y1;
         let clipWidth = -childBox.x1 + availWidth;
@@ -171,18 +175,26 @@ const DashSlideContainer = GObject.registerClass({
 
         switch (this.side) {
         case St.Side.LEFT:
-            clipWidth += overflow;
-            break;
         case St.Side.RIGHT:
-            clipX -= overflow;
-            clipWidth += overflow;
+            if (this.side === St.Side.LEFT) {
+                clipWidth += overflow;
+            } else {
+                clipX -= overflow;
+                clipWidth += overflow;
+            }
+            clipY -= axisOverflow;
+            clipHeight += 2 * axisOverflow;
             break;
         case St.Side.TOP:
-            clipHeight += overflow;
-            break;
         case St.Side.BOTTOM:
-            clipY -= overflow;
-            clipHeight += overflow;
+            if (this.side === St.Side.TOP) {
+                clipHeight += overflow;
+            } else {
+                clipY -= overflow;
+                clipHeight += overflow;
+            }
+            clipX -= axisOverflow;
+            clipWidth += 2 * axisOverflow;
             break;
         }
 
@@ -428,6 +440,11 @@ const DockedDash = GObject.registerClass({
         this.set_child(this._slider);
         this._slider.set_child(this._box);
         this._box.add_actor(this.dash);
+
+        // Don't let this box clip the magnified icons to the dock size: the
+        // slide container clip, that is opened up towards the screen, is the
+        // one that has to bound the dash.
+        Utils.unclipViewports([this._box]);
 
         // Add aligning container without tracking it for input region
         this._trackDock();

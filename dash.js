@@ -7,6 +7,7 @@ const {
     Gio,
     GLib,
     GObject,
+    Meta,
     Shell,
     St,
 } = imports.gi;
@@ -39,12 +40,11 @@ const DASH_VISIBILITY_TIMEOUT = 3;
 // The icons grow away from the screen edge and are allowed to overflow the
 // dock, as they do on macOS, so this is exported for the slide container to
 // size its clipping accordingly.
-var MAGNIFICATION = 2;
+var MAGNIFICATION = 1.45;
 // Amount of the extra size that is passed over to each further neighbour.
 const MAGNIFICATION_FALLOFF = 0.45;
 // How many icons per side are affected by the magnification.
 const MAGNIFICATION_SPREAD = 2;
-const MAGNIFICATION_DURATION = 80;
 
 const Labels = Object.freeze({
     SHOW_MOUNTS: Symbol('show-mounts'),
@@ -160,20 +160,35 @@ var DockDash = GObject.registerClass({
             name: 'dashtodockDashScrollview',
             hscrollbar_policy: this._isHorizontal ? St.PolicyType.EXTERNAL : St.PolicyType.NEVER,
             vscrollbar_policy: this._isHorizontal ?  St.PolicyType.NEVER : St.PolicyType.EXTERNAL,
-            x_expand: this._isHorizontal,
-            y_expand: !this._isHorizontal,
+            // Both expands, and the default FILL alignment, so that the
+            // scrollview fills the widened allocation given in vfunc_allocate
+            // instead of keeping its natural size inside it.
+            x_expand: true,
+            y_expand: true,
             enable_mouse_scrolling: false,
         });
 
         this._scrollView.connect('scroll-event', this._onScrollEvent.bind(this));
+
+        // The fade effect draws the scrollview through an offscreen buffer the
+        // size of its allocation, so it clips the magnified icons at the dock
+        // edge whatever the clips below allow. The stylesheet sets the fade
+        // offsets to zero, this makes sure the effect is gone even if some
+        // other stylesheet sets them back.
+        const dropFadeEffect = () => {
+            this._scrollView.get_effects().forEach(effect => {
+                if (effect instanceof St.ScrollViewFade)
+                    this._scrollView.remove_effect(effect);
+            });
+        };
+        dropFadeEffect();
+        this._scrollView.connect('style-changed', dropFadeEffect);
 
         // The scrollview clips its contents to its own allocation, which would
         // cut the magnified icons at the dock edge. Replace that with a clip
         // that is only tight along the scrolling axis and open towards the
         // screen: the slide container clips the whole dash anyway.
         this._scrollView.clip_to_allocation = false;
-        this._scrollView.connect('notify::allocation',
-            () => this._updateScrollViewClip());
 
         this._boxContainer = new St.BoxLayout({
             x_align: Clutter.ActorAlign.FILL,
@@ -197,15 +212,11 @@ var DockDash = GObject.registerClass({
         this._scrollView.add_actor(this._boxContainer);
 
         // StBoxLayout derives from StViewport, which clips its children to its
-        // own allocation: that is what would cut the magnified icons at the
-        // dock edge, well before the clips set below. Scrolled away icons stay
-        // clipped by the explicit clip set on the scrollview.
-        [this._boxContainer, this._box].forEach(box => {
-            if (box instanceof St.Viewport)
-                box.clip_to_view = false;
-            else
-                log(`dash-to-dock: ${box} is not a StViewport, icons may be clipped`);
-        });
+        // own allocation: every box between the icons and the dock would cut
+        // the magnified icons at the dock edge, well before the clips that are
+        // opened up towards the screen. Icons scrolled out of view stay clipped
+        // by the explicit clip set on the scrollview.
+        Utils.unclipViewports([this._dashContainer, this._boxContainer, this._box]);
 
         this._showAppsIcon = new AppIcons.DockShowAppsIcon(this._position);
         this._showAppsIcon.show(false);
@@ -215,7 +226,7 @@ var DockDash = GObject.registerClass({
         this.showAppsButton.connect('notify::hover', a => {
             if (this._showAppsIcon.get_parent() === this._boxContainer)
                 this._ensureItemVisibility(a);
-            this._queueMagnificationUpdate();
+            this._updateMagnification();
         });
         if (!this._isHorizontal)
             this._showAppsIcon.y_align = Clutter.ActorAlign.START;
@@ -244,6 +255,7 @@ var DockDash = GObject.registerClass({
 
         this.add_child(this._background);
         this.add_child(this._dashContainer);
+
 
         this._workId = Main.initializeDeferredWork(this._box, this._redisplay.bind(this));
 
@@ -321,11 +333,6 @@ var DockDash = GObject.registerClass({
 
     _onDestroy() {
         this.iconAnimator.destroy();
-
-        if (this._magnificationUpdateId) {
-            GLib.source_remove(this._magnificationUpdateId);
-            this._magnificationUpdateId = 0;
-        }
 
         if (this._requiresVisibilityTimeout) {
             GLib.source_remove(this._requiresVisibilityTimeout);
@@ -522,7 +529,12 @@ var DockDash = GObject.registerClass({
     }
 
     _ensureItemVisibility(actor) {
-        if (actor?.hover) {
+        const { adjustment: vAdjustment } = this._scrollView.vscroll;
+        const { adjustment: hAdjustment } = this._scrollView.hscroll;
+        const scrollable = vAdjustment.upper > vAdjustment.pageSize ||
+            hAdjustment.upper > hAdjustment.pageSize;
+
+        if (actor?.hover && scrollable) {
             const destroyId =
                 actor.connect('destroy', () => this._ensureItemVisibility(null));
             this._ensureActorVisibilityTimeoutId = GLib.timeout_add(
@@ -538,31 +550,72 @@ var DockDash = GObject.registerClass({
         }
     }
 
-    // How much the magnified icons stick out of the dock, towards the screen.
-    _magnificationOverflow() {
-        return Math.ceil(this.iconSize * (MAGNIFICATION - 1));
+    _magnificationScale(distance) {
+        return distance > MAGNIFICATION_SPREAD ? 1
+            : 1 + (MAGNIFICATION - 1) * MAGNIFICATION_FALLOFF ** distance;
     }
 
-    _updateScrollViewClip() {
-        const box = this._scrollView.get_allocation_box();
-        const width = box.get_width();
-        const height = box.get_height();
+    // How many pixels an icon at this distance from the pointed one gains.
+    _magnificationGrowth(distance) {
+        return this.iconSize * (this._magnificationScale(distance) - 1);
+    }
+
+    // Room needed towards the screen, and at both ends of the dock, where the
+    // first and the last icon grow past the end of the dash.
+    _magnificationOverflow() {
+        return Math.ceil(this._magnificationGrowth(0));
+    }
+
+    _magnificationAxisOverflow() {
+        return Math.ceil(this._magnificationGrowth(0) / 2);
+    }
+
+    // The scrollview clips its content to its own allocation down in C, so no
+    // property can let the magnified icons out of it: give it, instead, an
+    // allocation larger than the dock on every side by the room the icons
+    // need, and put its content back where it was, so that nothing moves.
+    // The dash preferred size is untouched, so the dock, its background and
+    // its struts keep the size they have.
+    vfunc_allocate(box) {
+        super.vfunc_allocate(box);
+
         const overflow = this._magnificationOverflow();
+        const axisOverflow = this._magnificationAxisOverflow();
+        if (!overflow && !axisOverflow)
+            return;
+
+        const scrollBox = this._scrollView.get_allocation_box();
+        const width = scrollBox.get_width();
+        const height = scrollBox.get_height();
+        const contentBox = new Clutter.ActorBox();
 
         switch (this._position) {
         case St.Side.LEFT:
-            this._scrollView.set_clip(0, 0, width + overflow, height);
-            break;
         case St.Side.RIGHT:
-            this._scrollView.set_clip(-overflow, 0, width + overflow, height);
+            if (this._position === St.Side.LEFT)
+                scrollBox.x2 += overflow;
+            else
+                scrollBox.x1 -= overflow;
+            scrollBox.y1 -= axisOverflow;
+            scrollBox.y2 += axisOverflow;
+            contentBox.set_origin(this._position === St.Side.LEFT ? 0 : overflow,
+                axisOverflow);
             break;
-        case St.Side.TOP:
-            this._scrollView.set_clip(0, 0, width, height + overflow);
-            break;
-        case St.Side.BOTTOM:
-            this._scrollView.set_clip(0, -overflow, width, height + overflow);
+        default:
+            if (this._position === St.Side.TOP)
+                scrollBox.y2 += overflow;
+            else
+                scrollBox.y1 -= overflow;
+            scrollBox.x1 -= axisOverflow;
+            scrollBox.x2 += axisOverflow;
+            contentBox.set_origin(axisOverflow,
+                this._position === St.Side.TOP ? 0 : overflow);
             break;
         }
+
+        contentBox.set_size(width, height);
+        this._scrollView.allocate(scrollBox);
+        this._boxContainer.allocate(contentBox);
     }
 
     // Icons grow away from the screen edge, keeping their edge-most side
@@ -595,7 +648,9 @@ var DockDash = GObject.registerClass({
     _magnifiableItems() {
         const items = this._box.get_children().filter(item => this._iconBinOf(item));
 
-        if (this._showAppsIcon.get_parent() === this._boxContainer) {
+        // The show apps icon may live in the scrollview or, when the dock is
+        // not extended, directly in the dash container.
+        if (this._showAppsIcon.get_parent()) {
             if (Docking.DockManager.settings.showAppsAtTop)
                 items.unshift(this._showAppsIcon);
             else
@@ -605,20 +660,6 @@ var DockDash = GObject.registerClass({
         return items;
     }
 
-    // Moving the pointer from an icon to the next one makes the former emit
-    // notify::hover before the latter, so updating on idle coalesces the two
-    // events and avoids a spurious shrink-and-grow in between.
-    _queueMagnificationUpdate() {
-        if (this._magnificationUpdateId)
-            return;
-
-        this._magnificationUpdateId = GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
-            this._magnificationUpdateId = 0;
-            this._updateMagnification();
-            return GLib.SOURCE_REMOVE;
-        });
-    }
-
     _updateMagnification() {
         const items = this._magnifiableItems();
         const hoveredIndex = items.findIndex(item => this._isItemHovered(item));
@@ -626,20 +667,19 @@ var DockDash = GObject.registerClass({
         items.forEach((item, index) => {
             const iconBin = this._iconBinOf(item);
             const distance = hoveredIndex < 0
-                ? Number.MAX_SAFE_INTEGER : Math.abs(index - hoveredIndex);
-            const scale = distance > MAGNIFICATION_SPREAD ? 1
-                : 1 + (MAGNIFICATION - 1) * MAGNIFICATION_FALLOFF ** distance;
+                ? MAGNIFICATION_SPREAD + 1 : Math.abs(index - hoveredIndex);
+            const scale = hoveredIndex < 0 ? 1 : this._magnificationScale(distance);
 
-            if (iconBin.scale_x === scale && !iconBin.get_transition('scale-x'))
+            if (iconBin.scale_x === scale)
                 return;
 
+            // Set the scale straight away: the magnification has to keep up
+            // with the pointer, and any transition here only makes the dock
+            // feel like it is lagging behind it.
             iconBin.set_pivot_point(...this._magnificationPivot());
-            iconBin.ease({
-                scale_x: scale,
-                scale_y: scale,
-                duration: MAGNIFICATION_DURATION,
-                mode: Clutter.AnimationMode.EASE_OUT_QUAD,
-            });
+            iconBin.remove_transition('scale-x');
+            iconBin.remove_transition('scale-y');
+            iconBin.set_scale(scale, scale);
         });
     }
 
@@ -664,7 +704,7 @@ var DockDash = GObject.registerClass({
 
         appIcon.connect('notify::hover', a => {
             this._ensureItemVisibility(a);
-            this._queueMagnificationUpdate();
+            this._updateMagnification();
         });
         appIcon.connect('clicked', actor => {
             ensureActorVisibleInScrollView(this._scrollView, actor);

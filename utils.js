@@ -2,7 +2,7 @@
             PropertyInjectionsHandler, SignalHandlersFlags, IconTheme,
             CancellableChild, getPosition, drawRoundedLine,
             getWindowsByObjectPath, shellAppCompare, shellWindowsCompare,
-            splitHandler, getMonitorManager, laterAdd, laterRemove */
+            splitHandler, getMonitorManager, laterAdd, laterRemove, unclipViewports */
 
 const {
     Clutter,
@@ -667,6 +667,22 @@ class CancellableChild extends Gio.Cancellable {
  */
 function getMonitorManager() {
     return global.backend.get_monitor_manager?.() ?? Meta.MonitorManager.get();
+}
+
+/**
+ * StBoxLayout derives from StViewport, which clips its children to its own
+ * allocation. Turn that off, so that an actor is free to paint outside of the
+ * box that holds it.
+ *
+ * @param actors
+ */
+function unclipViewports(actors) {
+    actors.forEach(actor => {
+        if (actor instanceof St.Viewport)
+            actor.clip_to_view = false;
+        else
+            log(`dash-to-dock: ${actor} is not a StViewport, it may clip`);
+    });
 }
 
 /**

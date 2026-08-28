@@ -433,8 +433,14 @@ $dock_style_modes: [null, shrink, extended, extended-shrink];
 }
 
 /* The fade effect renders the scrollview through an offscreen buffer sized on
- * its allocation, which would clip the magnified icons sticking out of it. */
-#dashtodockDashScrollview {
+ * its allocation, which clips the magnified icons sticking out of it.
+ *
+ * These selectors mirror the ones used above for the fade offsets: same
+ * specificity, but last in the file, so that they win. */
+.top #dashtodockDashScrollview,
+.bottom #dashtodockDashScrollview,
+.left #dashtodockDashScrollview,
+.right #dashtodockDashScrollview {
   -st-vfade-offset: 0px;
   -st-hfade-offset: 0px;
 }
