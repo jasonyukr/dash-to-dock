@@ -1,6 +1,6 @@
 // -*- mode: js; js-indent-level: 4; indent-tabs-mode: nil -*-
 
-/* exported DockDash, MAGNIFICATION */
+/* exported DockDash, MAGNIFICATION, magnificationRoom */
 
 const {
     Clutter,
@@ -41,16 +41,61 @@ const DASH_VISIBILITY_TIMEOUT = 3;
 // dock, as they do on macOS, so this is exported for the slide container to
 // size its clipping accordingly.
 var MAGNIFICATION = 1.6;
-// Amount of the extra size that is passed over to each further neighbour.
-const MAGNIFICATION_FALLOFF = 0.45;
-// How many icons per side are affected by the magnification.
+// How far the magnification reaches, counted in icons, on each side of the
+// pointer.
 const MAGNIFICATION_SPREAD = 2;
-// The magnification is animated, but it has to keep up with the pointer: a
-// long transition just makes the dock feel like it is lagging behind it.
+// How long the magnification takes to fade in when the pointer arrives over
+// the dock, and to fade out when it leaves. In between there is nothing to
+// interpolate: the wave simply follows the pointer, frame by frame.
 const MAGNIFICATION_DURATION = 130;
 
-// Where the scale and the lean an icon is heading to are remembered.
-const MAGNIFICATION_TARGET = Symbol('magnification-target');
+// A raised cosine: an icon right under the pointer is fully magnified, one
+// MAGNIFICATION_SPREAD away is not magnified at all, and the curve is flat at
+// both ends, so the wave neither starts nor stops abruptly as it travels.
+function magnificationWeight(distance) {
+    if (distance >= MAGNIFICATION_SPREAD)
+        return 0;
+
+    return (Math.cos(Math.PI * distance / MAGNIFICATION_SPREAD) + 1) / 2;
+}
+
+function magnificationScale(distance) {
+    return 1 + (MAGNIFICATION - 1) * magnificationWeight(distance);
+}
+
+// How far an icon leans away from the pointer. Growing evenly about its own
+// centre would make it reach into the icon under the pointer and, since
+// siblings paint in child order, the one after it would be drawn on top of
+// it. The lean is faded in over the first icon of distance, so that an icon
+// does not flip from leaning one way to the other as the pointer crosses it.
+function magnificationLean(distance, growth) {
+    return growth / 2 * Math.min(distance, 1);
+}
+
+/**
+ * The room the magnified icons need outside the dash, in pixels: `overflow`
+ * towards the screen, where they grow away from the edge, and `axisOverflow`
+ * at both ends of the dock, where the end icon grows and leans past the dash.
+ *
+ * @param {number} iconSize - the unmagnified icon size
+ * @returns {{overflow: number, axisOverflow: number}} the room needed
+ */
+var magnificationRoom = iconSize => {
+    const growthAt = distance => iconSize * (magnificationScale(distance) - 1);
+
+    // The lean peaks between the pointer and the next icon rather than at
+    // either of them, so the end is sampled rather than solved for.
+    let axis = 0;
+    for (let distance = 0; distance <= MAGNIFICATION_SPREAD; distance += 0.05) {
+        const growth = growthAt(distance);
+        axis = Math.max(axis, growth / 2 + magnificationLean(distance, growth));
+    }
+
+    return {
+        overflow: Math.ceil(growthAt(0)),
+        axisOverflow: Math.ceil(axis),
+    };
+};
 
 const Labels = Object.freeze({
     SHOW_MOUNTS: Symbol('show-mounts'),
@@ -232,7 +277,7 @@ var DockDash = GObject.registerClass({
         this.showAppsButton.connect('notify::hover', a => {
             if (this._showAppsIcon.get_parent() === this._boxContainer)
                 this._ensureItemVisibility(a);
-            this._updateMagnification();
+            this._trackMagnification();
         });
         if (!this._isHorizontal)
             this._showAppsIcon.y_align = Clutter.ActorAlign.START;
@@ -339,6 +384,7 @@ var DockDash = GObject.registerClass({
 
     _onDestroy() {
         this.iconAnimator.destroy();
+        this._stopTrackingMagnification();
 
         if (this._requiresVisibilityTimeout) {
             GLib.source_remove(this._requiresVisibilityTimeout);
@@ -556,30 +602,6 @@ var DockDash = GObject.registerClass({
         }
     }
 
-    _magnificationScale(distance) {
-        return distance > MAGNIFICATION_SPREAD ? 1
-            : 1 + (MAGNIFICATION - 1) * MAGNIFICATION_FALLOFF ** distance;
-    }
-
-    // How many pixels an icon at this distance from the pointed one gains.
-    _magnificationGrowth(distance) {
-        return this.iconSize * (this._magnificationScale(distance) - 1);
-    }
-
-    // Room needed towards the screen, and at both ends of the dock, where the
-    // first and the last icon grow past the end of the dash.
-    _magnificationOverflow() {
-        return Math.ceil(this._magnificationGrowth(0));
-    }
-
-    // At the ends of the dock either the first icon is the pointed one and
-    // grows half its gain past the dash, or it is a neighbour that leans away
-    // from the pointed one and so clears its slot by its whole gain.
-    _magnificationAxisOverflow() {
-        return Math.ceil(Math.max(this._magnificationGrowth(0) / 2,
-            this._magnificationGrowth(1)));
-    }
-
     // The scrollview clips its content to its own allocation down in C, so no
     // property can let the magnified icons out of it: give it, instead, an
     // allocation larger than the dock on every side by the room the icons
@@ -589,8 +611,7 @@ var DockDash = GObject.registerClass({
     vfunc_allocate(box) {
         super.vfunc_allocate(box);
 
-        const overflow = this._magnificationOverflow();
-        const axisOverflow = this._magnificationAxisOverflow();
+        const { overflow, axisOverflow } = magnificationRoom(this.iconSize);
         if (!overflow && !axisOverflow)
             return;
 
@@ -644,30 +665,11 @@ var DockDash = GObject.registerClass({
         }
     }
 
-    // How far an icon leans away from the pointed one, the way the dock does
-    // on macOS. Growing symmetrically would make the neighbours reach into the
-    // pointed icon and, since siblings paint in child order, the one after it
-    // would be drawn on top of it. Leaning away keeps the pointed icon clear.
-    // `direction` is the sign of the item's offset from the pointed one.
-    _magnificationOffset(direction, distance) {
-        if (!direction)
-            return [0, 0];
-
-        const rtl = Clutter.get_default_text_direction() === Clutter.TextDirection.RTL;
-        const away = this._isHorizontal && rtl ? -direction : direction;
-        const offset = away * this._magnificationGrowth(distance) / 2;
-        return this._isHorizontal ? [offset, 0] : [0, offset];
-    }
-
     // The actor that is actually magnified: the bin holding the icon texture.
     // Scaling it leaves the dash allocation untouched, so magnifying an icon
     // never moves the others.
     _iconBinOf(item) {
         return item?.child?.icon?._iconBin ?? item?.icon?._iconBin ?? null;
-    }
-
-    _isItemHovered(item) {
-        return !!(item?.child?.hover ?? item?.toggleButton?.hover);
     }
 
     // The dash items in visual order, so that neighbours can be magnified too.
@@ -686,37 +688,128 @@ var DockDash = GObject.registerClass({
         return items;
     }
 
-    _updateMagnification() {
+    // The magnification is recomputed every frame while the pointer is over
+    // the dock, from where the pointer actually is rather than from which icon
+    // it happens to be over. Updating once per icon crossed instead moves the
+    // whole wave a full icon at a time, which reads as stuttering however
+    // short the transition between one step and the next is made.
+    _trackMagnification() {
+        if (this._magnificationTimeline)
+            return;
+
+        this._magnificationCache = null;
+        this._magnificationLastFrame = 0;
+        this._magnificationPointer = null;
+
+        const timeline = Clutter.Timeline.new_for_actor(this, 1000);
+        timeline.set_repeat_count(-1);
+        timeline.connect('new-frame', () => this._updateMagnification());
+        this._magnificationTimeline = timeline;
+        timeline.start();
+
+        this._updateMagnification();
+    }
+
+    _stopTrackingMagnification() {
+        if (!this._magnificationTimeline)
+            return;
+
+        this._magnificationTimeline.stop();
+        this._magnificationTimeline = null;
+        this._magnificationCache = null;
+    }
+
+    // Where every icon sits along the dock, and how far apart they are. The
+    // magnification only ever changes icon transforms, which leave the slots
+    // the icons were given untouched, so this holds for as long as the dash is
+    // not rebuilt and is worth measuring once instead of on every frame.
+    _magnificationGeometry() {
         const items = this._magnifiableItems();
-        const hoveredIndex = items.findIndex(item => this._isItemHovered(item));
+        if (this._magnificationCache?.icons.length === items.length)
+            return this._magnificationCache;
 
-        items.forEach((item, index) => {
-            const iconBin = this._iconBinOf(item);
-            const distance = hoveredIndex < 0
-                ? MAGNIFICATION_SPREAD + 1 : Math.abs(index - hoveredIndex);
-            const scale = hoveredIndex < 0 ? 1 : this._magnificationScale(distance);
-
-            const direction = hoveredIndex < 0 ? 0 : Math.sign(index - hoveredIndex);
-            const [offsetX, offsetY] = this._magnificationOffset(direction, distance);
-
-            // Compare against the state we are heading to, not the one that is
-            // currently being painted, so that a transition already going the
-            // right way is left alone instead of being restarted.
-            const target = `${scale}:${offsetX}:${offsetY}`;
-            if (iconBin[MAGNIFICATION_TARGET] === target)
-                return;
-            iconBin[MAGNIFICATION_TARGET] = target;
-
-            iconBin.set_pivot_point(...this._magnificationPivot());
-            iconBin.ease({
-                scale_x: scale,
-                scale_y: scale,
-                translation_x: offsetX,
-                translation_y: offsetY,
-                duration: MAGNIFICATION_DURATION,
-                mode: Clutter.AnimationMode.EASE_OUT_QUAD,
-            });
+        const icons = items.map(item => {
+            const [x, y] = item.get_transformed_position();
+            const [width, height] = item.get_transformed_size();
+            return {
+                bin: this._iconBinOf(item),
+                center: this._isHorizontal ? x + width / 2 : y + height / 2,
+            };
         });
+
+        // The distance from one icon to the next is the unit the magnification
+        // falls off over, so that the wave covers the same icons whatever the
+        // icon size and the spacing around them are.
+        const span = icons.length > 1
+            ? icons[icons.length - 1].center - icons[0].center : 0;
+        const pitch = span > 0 ? span / (icons.length - 1) : this.iconSize;
+
+        this._magnificationCache = { icons, pitch };
+        return this._magnificationCache;
+    }
+
+    _pointerOverDash(x, y) {
+        const [dashX, dashY] = this.get_transformed_position();
+        const [width, height] = this.get_transformed_size();
+        return x >= dashX && x < dashX + width &&
+               y >= dashY && y < dashY + height;
+    }
+
+    // Ramps from 0 to 1 while the pointer is over the dock and back down once
+    // it leaves, so that the wave fades in instead of springing to full size
+    // under a pointer that arrived from the side, mid-dock.
+    _magnificationFadeAmount(inside) {
+        const now = GLib.get_monotonic_time() / 1000;
+        const elapsed = this._magnificationLastFrame
+            ? now - this._magnificationLastFrame : 0;
+        this._magnificationLastFrame = now;
+
+        const step = elapsed / MAGNIFICATION_DURATION;
+        const fade = this._magnificationFade ?? 0;
+        this._magnificationFade = inside
+            ? Math.min(1, fade + step) : Math.max(0, fade - step);
+
+        return this._magnificationFade;
+    }
+
+    _updateMagnification() {
+        const [pointerX, pointerY] = global.get_pointer();
+        const inside = this._pointerOverDash(pointerX, pointerY);
+        const pointer = this._isHorizontal ? pointerX : pointerY;
+        const fade = this._magnificationFadeAmount(inside);
+
+        // Nothing to do for a pointer that has not moved along the dock once
+        // the wave has finished fading, which is most of the frames spent with
+        // the pointer resting on an icon.
+        if (pointer !== this._magnificationPointer ||
+            fade !== this._magnificationAppliedFade) {
+            this._magnificationPointer = pointer;
+            this._magnificationAppliedFade = fade;
+
+            const { icons, pitch } = this._magnificationGeometry();
+            const pivot = this._magnificationPivot();
+            // What is left of the space between two icons once one of them
+            // has grown into it, which is as far as the other may lean before
+            // the two would touch.
+            const gap = Math.max(0, pitch - this.iconSize);
+
+            icons.forEach(({ bin, center }) => {
+                const distance = Math.abs(pointer - center) / pitch;
+                const scale = 1 + (magnificationScale(distance) - 1) * fade;
+                const growth = this.iconSize * (scale - 1);
+                const lean = Math.sign(center - pointer) *
+                    Math.min(magnificationLean(distance, growth),
+                        Math.max(0, gap - growth / 2));
+
+                bin.set_pivot_point(...pivot);
+                bin.set_scale(scale, scale);
+                bin.set_translation(this._isHorizontal ? lean : 0,
+                    this._isHorizontal ? 0 : lean, 0);
+            });
+        }
+
+        if (!inside && !fade)
+            this._stopTrackingMagnification();
     }
 
     _createAppItem(app) {
@@ -740,7 +833,7 @@ var DockDash = GObject.registerClass({
 
         appIcon.connect('notify::hover', a => {
             this._ensureItemVisibility(a);
-            this._updateMagnification();
+            this._trackMagnification();
         });
         appIcon.connect('clicked', actor => {
             ensureActorVisibleInScrollView(this._scrollView, actor);

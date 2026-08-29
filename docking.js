@@ -164,10 +164,8 @@ const DashSlideContainer = GObject.registerClass({
         // side stays clipped exactly as before.
         // Room for the magnified icons: towards the screen, and at both ends
         // of the dock, where the icons are pushed by the ones that grew.
-        const growth = DockManager.settings.dashMaxIconSize *
-            (DockDash.MAGNIFICATION - 1);
-        const overflow = Math.ceil(growth);
-        const axisOverflow = Math.ceil(growth / 2);
+        const { overflow, axisOverflow } =
+            DockDash.magnificationRoom(DockManager.settings.dashMaxIconSize);
         let clipX = -childBox.x1;
         let clipY = -childBox.y1;
         let clipWidth = -childBox.x1 + availWidth;
