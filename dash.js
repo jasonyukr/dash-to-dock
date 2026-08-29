@@ -40,11 +40,17 @@ const DASH_VISIBILITY_TIMEOUT = 3;
 // The icons grow away from the screen edge and are allowed to overflow the
 // dock, as they do on macOS, so this is exported for the slide container to
 // size its clipping accordingly.
-var MAGNIFICATION = 1.45;
+var MAGNIFICATION = 1.6;
 // Amount of the extra size that is passed over to each further neighbour.
 const MAGNIFICATION_FALLOFF = 0.45;
 // How many icons per side are affected by the magnification.
 const MAGNIFICATION_SPREAD = 2;
+// The magnification is animated, but it has to keep up with the pointer: a
+// long transition just makes the dock feel like it is lagging behind it.
+const MAGNIFICATION_DURATION = 130;
+
+// Where the scale and the lean an icon is heading to are remembered.
+const MAGNIFICATION_TARGET = Symbol('magnification-target');
 
 const Labels = Object.freeze({
     SHOW_MOUNTS: Symbol('show-mounts'),
@@ -566,8 +572,12 @@ var DockDash = GObject.registerClass({
         return Math.ceil(this._magnificationGrowth(0));
     }
 
+    // At the ends of the dock either the first icon is the pointed one and
+    // grows half its gain past the dash, or it is a neighbour that leans away
+    // from the pointed one and so clears its slot by its whole gain.
     _magnificationAxisOverflow() {
-        return Math.ceil(this._magnificationGrowth(0) / 2);
+        return Math.ceil(Math.max(this._magnificationGrowth(0) / 2,
+            this._magnificationGrowth(1)));
     }
 
     // The scrollview clips its content to its own allocation down in C, so no
@@ -618,8 +628,9 @@ var DockDash = GObject.registerClass({
         this._boxContainer.allocate(contentBox);
     }
 
-    // Icons grow away from the screen edge, keeping their edge-most side
-    // anchored, the way the macOS dock does.
+    // Icons grow away from the screen edge, so the growth is never cut off by
+    // the dock. Along the dock they grow evenly to both sides; the leaning is
+    // done with a translation instead, see _magnificationOffset().
     _magnificationPivot() {
         switch (this._position) {
         case St.Side.LEFT:
@@ -631,6 +642,21 @@ var DockDash = GObject.registerClass({
         default:
             return [0.5, 1];
         }
+    }
+
+    // How far an icon leans away from the pointed one, the way the dock does
+    // on macOS. Growing symmetrically would make the neighbours reach into the
+    // pointed icon and, since siblings paint in child order, the one after it
+    // would be drawn on top of it. Leaning away keeps the pointed icon clear.
+    // `direction` is the sign of the item's offset from the pointed one.
+    _magnificationOffset(direction, distance) {
+        if (!direction)
+            return [0, 0];
+
+        const rtl = Clutter.get_default_text_direction() === Clutter.TextDirection.RTL;
+        const away = this._isHorizontal && rtl ? -direction : direction;
+        const offset = away * this._magnificationGrowth(distance) / 2;
+        return this._isHorizontal ? [offset, 0] : [0, offset];
     }
 
     // The actor that is actually magnified: the bin holding the icon texture.
@@ -670,16 +696,26 @@ var DockDash = GObject.registerClass({
                 ? MAGNIFICATION_SPREAD + 1 : Math.abs(index - hoveredIndex);
             const scale = hoveredIndex < 0 ? 1 : this._magnificationScale(distance);
 
-            if (iconBin.scale_x === scale)
-                return;
+            const direction = hoveredIndex < 0 ? 0 : Math.sign(index - hoveredIndex);
+            const [offsetX, offsetY] = this._magnificationOffset(direction, distance);
 
-            // Set the scale straight away: the magnification has to keep up
-            // with the pointer, and any transition here only makes the dock
-            // feel like it is lagging behind it.
+            // Compare against the state we are heading to, not the one that is
+            // currently being painted, so that a transition already going the
+            // right way is left alone instead of being restarted.
+            const target = `${scale}:${offsetX}:${offsetY}`;
+            if (iconBin[MAGNIFICATION_TARGET] === target)
+                return;
+            iconBin[MAGNIFICATION_TARGET] = target;
+
             iconBin.set_pivot_point(...this._magnificationPivot());
-            iconBin.remove_transition('scale-x');
-            iconBin.remove_transition('scale-y');
-            iconBin.set_scale(scale, scale);
+            iconBin.ease({
+                scale_x: scale,
+                scale_y: scale,
+                translation_x: offsetX,
+                translation_y: offsetY,
+                duration: MAGNIFICATION_DURATION,
+                mode: Clutter.AnimationMode.EASE_OUT_QUAD,
+            });
         });
     }
 
